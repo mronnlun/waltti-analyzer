@@ -8,4 +8,10 @@ public class WalttiSettings
     public string DigitransitApiKey { get; set; } = "";
     public string DefaultStopId { get; set; } = "Vaasa:309392";
     public bool SyncEnabled { get; set; } = true;
+
+    /// <summary>
+    /// Observations and collection log entries older than this many months are deleted by the
+    /// background sync. Set to 0 to keep everything.
+    /// </summary>
+    public int RetentionMonths { get; set; } = 6;
 }

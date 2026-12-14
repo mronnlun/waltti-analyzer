@@ -8,7 +8,8 @@ namespace WalttiAnalyzer.Web.Services;
 
 /// <summary>
 /// Runs data synchronization on startup and then every 3 minutes.
-/// Performs stop/route discovery and sliding-window realtime polling.
+/// Performs stop/route discovery, sliding-window realtime polling and the daily
+/// retention purge of data older than <see cref="WalttiSettings.RetentionMonths"/>.
 /// </summary>
 public class DataSyncBackgroundService : BackgroundService
 {
@@ -24,8 +25,23 @@ public class DataSyncBackgroundService : BackgroundService
     /// <summary>Minimum minutes between stop discovery runs within the same day.</summary>
     private const int DiscoveryIntervalMinutes = 50;
 
+    /// <summary>Helsinki hour from which the daily retention purge may run: no buses, no users.</summary>
+    private const int RetentionHour = 3;
+
+    /// <summary>
+    /// Upper bound for one retention run. A purge must never hold up the next realtime poll,
+    /// because delays that are not collected in time cannot be recovered.
+    /// </summary>
+    private static readonly TimeSpan RetentionTimeBudget = TimeSpan.FromSeconds(45);
+
     /// <summary>Tracks the last poll time so the sliding window overlaps correctly.</summary>
     private long? _lastPollUnixUtc;
+
+    /// <summary>Helsinki day of the last completed retention run.</summary>
+    private DateOnly? _lastRetentionDay;
+
+    /// <summary>True while expired rows remain, so the purge continues on every cycle.</summary>
+    private bool _retentionBacklog;
 
     public DataSyncBackgroundService(IServiceScopeFactory scopeFactory,
         ILogger<DataSyncBackgroundService> logger, IOptions<WalttiSettings> settings)
@@ -102,6 +118,8 @@ public class DataSyncBackgroundService : BackgroundService
                 pollActivity?.SetTag("result.propagated", result.GetValueOrDefault("propagated"));
                 _logger.LogInformation("Sliding window poll result: {@Result}", result);
             }
+
+            await RunRetentionAsync(scope.ServiceProvider, now, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -111,6 +129,38 @@ public class DataSyncBackgroundService : BackgroundService
         {
             cycleActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
             _logger.LogError(ex, "Sync cycle failed");
+        }
+    }
+
+    /// <summary>
+    /// Deletes expired data once a day in the small hours, and on every cycle while a backlog
+    /// remains (the first run after enabling retention, or after a failed run).
+    /// </summary>
+    private async Task RunRetentionAsync(IServiceProvider services, DateTime helsinkiNow,
+        CancellationToken cancellationToken)
+    {
+        if (_settings.RetentionMonths <= 0) return;
+
+        var today = DateOnly.FromDateTime(helsinkiNow);
+        var dueToday = _lastRetentionDay != today && helsinkiNow.Hour >= RetentionHour;
+        if (!_retentionBacklog && !dueToday) return;
+
+        // A failed purge must not fail the sync cycle: collection already succeeded.
+        try
+        {
+            using var activity = ActivitySource.StartActivity("RetentionPurge");
+            var result = await services.GetRequiredService<RetentionService>()
+                .PurgeExpiredAsync(timeBudget: RetentionTimeBudget, ct: cancellationToken);
+            activity?.SetTag("result.observations_deleted", result.ObservationsDeleted);
+            activity?.SetTag("result.log_entries_deleted", result.LogEntriesDeleted);
+            activity?.SetTag("result.more_pending", result.MorePending);
+            _retentionBacklog = result.MorePending;
+            _lastRetentionDay = today;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _retentionBacklog = true;
+            _logger.LogWarning(ex, "Retention purge failed; retrying on the next sync cycle");
         }
     }
 }

@@ -43,6 +43,7 @@ else
 builder.Services.AddScoped<DatabaseService>();
 builder.Services.AddScoped<AnalyzerService>();
 builder.Services.AddScoped<CollectorService>();
+builder.Services.AddScoped<RetentionService>();
 
 builder.Services.AddHttpClient<DigitransitClient>((sp, client) =>
 {
@@ -130,7 +131,11 @@ app.MapGet("/api/status", async (DatabaseService db, IOptions<WalttiSettings> op
     var s = opts.Value;
     var discover = await db.GetLatestCollectionAsync(s.FeedId, "discover");
     var realtime = await db.GetLatestCollectionAsync(s.FeedId, "realtime");
-    return Results.Ok(new { feed_id = s.FeedId, default_stop_id = s.DefaultStopId, last_discover = discover, last_realtime = realtime });
+    return Results.Ok(new
+    {
+        feed_id = s.FeedId, default_stop_id = s.DefaultStopId, retention_months = s.RetentionMonths,
+        last_discover = discover, last_realtime = realtime
+    });
 });
 
 app.MapGet("/api/stops", async (DatabaseService db, IOptions<WalttiSettings> opts) =>
