@@ -345,6 +345,170 @@ public class AnalyzerTests : IDisposable
     }
 
     [Fact]
+    public async Task SummaryMedianWithOddCountIsMiddleValue()
+    {
+        await SetupTripsAndObsAsync(new[]
+        {
+            ("odd1", "Vaasa:3", 24000, 200, 2),
+            ("odd2", "Vaasa:3", 24100, -30, 2),
+            ("odd3", "Vaasa:3", 24200, 45, 2),
+        });
+
+        var summary = await _analyzer.GetSummaryAsync("Vaasa:309392", "2026-04-02", "2026-04-02");
+
+        Assert.Equal(45.0, summary["median_delay_seconds"]);
+    }
+
+    [Fact]
+    public async Task SummaryReportsEarlyLateAndOutlierStatistics()
+    {
+        await SetupTripsAndObsAsync(new[]
+        {
+            ("st1", "Vaasa:3", 24000, -120, 2),
+            ("st2", "Vaasa:3", 24100, -40, 2),
+            ("st3", "Vaasa:3", 24200, 100, 2),
+            ("st4", "Vaasa:3", 24300, 601, 2),
+            ("st5", "Vaasa:3", 24400, 2500, 2),    // suspect GPS: excluded from delay stats
+            ("st6", "Vaasa:3", 24500, -1801, 2),   // suspect GPS: excluded from delay stats
+        });
+
+        var summary = await _analyzer.GetSummaryAsync("Vaasa:309392", "2026-04-02", "2026-04-02");
+
+        Assert.Equal(6, summary["total_departures"]);
+        Assert.Equal(1, summary["service_days"]);
+        Assert.Equal(2, summary["suspect_gps"]);
+        Assert.Equal(50.0, summary["on_time_pct"]);          // 2 of 4 clean rows
+        Assert.Equal(350.5, summary["avg_late_seconds"]);    // (100 + 601) / 2
+        Assert.Equal(-80.0, summary["avg_early_seconds"]);   // (-120 + -40) / 2
+        Assert.Equal(601, summary["max_late_seconds"]);
+        Assert.Equal(-120, summary["max_early_seconds"]);
+        Assert.Equal(30.0, summary["median_delay_seconds"]); // (-40 + 100) / 2
+        Assert.Equal(100.0, summary["measured_pct"]);
+    }
+
+    [Fact]
+    public async Task SummaryCountsServiceDaysAcrossDates()
+    {
+        await _fixture.Db.UpsertTripsBatchAsync([
+            new Dictionary<string, object?> { ["gtfs_id"] = "Vaasa:day_trip", ["route_gtfs_id"] = "Vaasa:3",
+                ["headsign"] = "H", ["direction_id"] = 0 },
+        ]);
+        await _fixture.Db.UpsertObservationsBatchAsync(new[] { 20260401, 20260402, 20260405 }
+            .Select(date => new Dictionary<string, object?> {
+                ["stop_gtfs_id"] = "Vaasa:309392", ["trip_gtfs_id"] = "Vaasa:day_trip",
+                ["service_date"] = date, ["scheduled_departure"] = 24100,
+                ["departure_delay"] = 10, ["delay_source"] = 2, ["realtime_state"] = "UPDATED",
+            }).ToList());
+
+        var summary = await _analyzer.GetSummaryAsync("Vaasa:309392", "2026-04-01", "2026-04-04");
+
+        Assert.Equal(2, summary["total_departures"]);
+        Assert.Equal(2, summary["service_days"]);
+    }
+
+    [Fact]
+    public async Task SummaryAllStopsExcludesStopsFromOtherFeeds()
+    {
+        await _fixture.Db.UpsertStopAsync("Other:1", "Other feed stop", null, 60.0, 24.0);
+        await _fixture.Db.UpsertTripsBatchAsync([
+            new Dictionary<string, object?> { ["gtfs_id"] = "Vaasa:feed_trip", ["route_gtfs_id"] = "Vaasa:3",
+                ["headsign"] = "H", ["direction_id"] = 0 },
+        ]);
+        await _fixture.Db.UpsertObservationsBatchAsync(new[] { "Vaasa:309392", "Other:1" }
+            .Select(stop => new Dictionary<string, object?> {
+                ["stop_gtfs_id"] = stop, ["trip_gtfs_id"] = "Vaasa:feed_trip",
+                ["service_date"] = 20260402, ["scheduled_departure"] = 24100,
+                ["departure_delay"] = 10, ["delay_source"] = 2, ["realtime_state"] = "UPDATED",
+            }).ToList());
+
+        var summary = await _analyzer.GetSummaryAsync(null, "2026-04-02", "2026-04-02", feedId: "Vaasa");
+        var breakdown = await _analyzer.GetRouteBreakdownAsync(null, "2026-04-02", "2026-04-02", feedId: "Vaasa");
+        var hourly = await _analyzer.GetDelayByHourAsync(null, "2026-04-02", "2026-04-02", feedId: "Vaasa");
+
+        Assert.Equal(1, summary["total_departures"]);
+        Assert.Equal(1, Assert.Single(breakdown)["departures"]);
+        Assert.Equal(1, Assert.Single(hourly)["departures"]);
+    }
+
+    [Fact]
+    public async Task RouteBreakdownReportsStatisticsPerRouteInRouteOrder()
+    {
+        await SetupTripsAndObsAsync(new[]
+        {
+            ("rb9", "Vaasa:9", 24000, 90, 2),
+            ("rb3a", "Vaasa:3", 24100, -100, 2),
+            ("rb3b", "Vaasa:3", 24200, 200, 2),
+            ("rb3c", "Vaasa:3", 24300, 400, 2),
+            ("rb3d", "Vaasa:3", 24400, 3000, 2),   // suspect GPS
+            ("rb3e", "Vaasa:3", 24500, 50, 1),     // propagated: counted as departure only
+        });
+
+        var breakdown = await _analyzer.GetRouteBreakdownAsync("Vaasa:309392", "2026-04-02", "2026-04-02");
+
+        Assert.Equal(new[] { "3", "9" }, breakdown.Select(r => (string)r["route"]!).ToArray());
+        var route3 = breakdown[0];
+        Assert.Equal(5, route3["departures"]);
+        Assert.Equal(4, route3["measured"]);
+        Assert.Equal(0.0, route3["on_time_pct"]);
+        Assert.Equal(300.0, route3["avg_late_seconds"]);
+        Assert.Equal(-100.0, route3["avg_early_seconds"]);
+        Assert.Equal(400, route3["max_late_seconds"]);
+        Assert.Equal(-100, route3["max_early_seconds"]);
+        Assert.Equal(1, route3["suspect_gps"]);
+        Assert.Equal(100.0, breakdown[1]["on_time_pct"]);
+    }
+
+    [Fact]
+    public async Task RouteBreakdownHonoursHeadsignAndTimeFilters()
+    {
+        await _fixture.Db.UpsertTripsBatchAsync([
+            new Dictionary<string, object?> { ["gtfs_id"] = "Vaasa:hf_a", ["route_gtfs_id"] = "Vaasa:3",
+                ["headsign"] = "Keskusta", ["direction_id"] = 0 },
+            new Dictionary<string, object?> { ["gtfs_id"] = "Vaasa:hf_b", ["route_gtfs_id"] = "Vaasa:9",
+                ["headsign"] = "Gerby", ["direction_id"] = 0 },
+            new Dictionary<string, object?> { ["gtfs_id"] = "Vaasa:hf_c", ["route_gtfs_id"] = "Vaasa:3",
+                ["headsign"] = "Keskusta", ["direction_id"] = 0 },
+        ]);
+        await _fixture.Db.UpsertObservationsBatchAsync(new[] { ("Vaasa:hf_a", 7 * 3600), ("Vaasa:hf_b", 7 * 3600), ("Vaasa:hf_c", 12 * 3600) }
+            .Select(x => new Dictionary<string, object?> {
+                ["stop_gtfs_id"] = "Vaasa:309392", ["trip_gtfs_id"] = x.Item1,
+                ["service_date"] = 20260402, ["scheduled_departure"] = x.Item2,
+                ["departure_delay"] = 10, ["delay_source"] = 2, ["realtime_state"] = "UPDATED",
+            }).ToList());
+
+        var breakdown = await _analyzer.GetRouteBreakdownAsync("Vaasa:309392", "2026-04-02", "2026-04-02",
+            timeFrom: 6 * 3600, timeTo: 8 * 3600, headsign: "Keskusta");
+
+        var only = Assert.Single(breakdown);
+        Assert.Equal("3", only["route"]);
+        Assert.Equal(1, only["departures"]);
+    }
+
+    [Fact]
+    public async Task DelayByHourAveragesCleanDelaysInHourOrder()
+    {
+        await SetupTripsAndObsAsync(new[]
+        {
+            ("h9", "Vaasa:3", 9 * 3600 + 10, 30, 2),
+            ("h7a", "Vaasa:3", 7 * 3600 + 10, -60, 2),
+            ("h7b", "Vaasa:3", 7 * 3600 + 20, 120, 2),
+            ("h7c", "Vaasa:3", 7 * 3600 + 30, 0, 2),
+            ("h7d", "Vaasa:3", 7 * 3600 + 40, 5000, 2),   // suspect GPS: excluded from averages
+            ("h7e", "Vaasa:3", 7 * 3600 + 50, 700, 1),    // propagated: excluded from averages
+        });
+
+        var hourly = await _analyzer.GetDelayByHourAsync("Vaasa:309392", "2026-04-02", "2026-04-02");
+
+        Assert.Equal(new[] { 7, 9 }, hourly.Select(h => (int)h["hour"]!).ToArray());
+        var hour7 = hourly[0];
+        Assert.Equal(5, hour7["departures"]);
+        Assert.Equal(4, hour7["measured"]);
+        Assert.Equal(20.0, hour7["avg_delay_seconds"]);     // (-60 + 120 + 0) / 3
+        Assert.Equal(120.0, hour7["avg_late_seconds"]);
+        Assert.Equal(-60.0, hour7["avg_early_seconds"]);
+    }
+
+    [Fact]
     public void ParseTime()
     {
         Assert.Equal(16 * 3600 + 5 * 60, AnalyzerService.ParseTime("16:05"));

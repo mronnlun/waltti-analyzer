@@ -1,6 +1,7 @@
 using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
+using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using WalttiAnalyzer.Core.Data;
@@ -12,16 +13,21 @@ public class DatabaseService
 {
     private readonly WalttiDbContext _context;
     private readonly ILogger<DatabaseService> _logger;
+    private readonly ReportDb _reports;
 
     private bool IsSqlite => _context.Database.ProviderName?.Contains("Sqlite") ?? false;
 
-    private static readonly TimeZoneInfo HelsinkiTz =
-        TimeZoneInfo.FindSystemTimeZoneById("Europe/Helsinki");
+    /// <summary>Ids of the seeded realtime_states rows (see <see cref="SeedRealtimeStates"/>).</summary>
+    private static readonly Dictionary<string, int> RealtimeStateIds = new()
+    {
+        ["SCHEDULED"] = 0, ["UPDATED"] = 1, ["CANCELED"] = 2, ["SKIPPED"] = 3, ["ADDED"] = 4, ["MODIFIED"] = 5,
+    };
 
     public DatabaseService(WalttiDbContext context, ILogger<DatabaseService> logger)
     {
         _context = context;
         _logger = logger;
+        _reports = new ReportDb(context, logger);
     }
 
     // -----------------------------------------------------------------------
@@ -298,41 +304,48 @@ public class DatabaseService
     // Stop operations
     // -----------------------------------------------------------------------
 
-    public async Task UpsertStopAsync(string gtfsId, string name, string? code, double? lat, double? lon)
-    {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        if (IsSqlite)
-        {
-            await _context.Database.ExecuteSqlAsync($@"
-                INSERT INTO stops (gtfs_id, name, code, lat, lon, updated_at)
-                VALUES ({gtfsId}, {name}, {code}, {lat}, {lon}, {now})
-                ON CONFLICT(gtfs_id) DO UPDATE SET
-                    name=excluded.name, code=excluded.code,
-                    lat=excluded.lat, lon=excluded.lon, updated_at=excluded.updated_at");
-        }
-        else
-        {
-            await _context.Database.ExecuteSqlAsync($@"
-                MERGE stops AS t
-                USING (SELECT {gtfsId} AS gtfs_id, {name} AS name, {code} AS code,
-                              {lat} AS lat, {lon} AS lon, {now} AS updated_at) AS s
-                ON t.gtfs_id = s.gtfs_id
-                WHEN MATCHED THEN UPDATE SET
-                    name=s.name, code=s.code, lat=s.lat, lon=s.lon, updated_at=s.updated_at
-                WHEN NOT MATCHED THEN INSERT (gtfs_id, name, code, lat, lon, updated_at)
-                    VALUES (s.gtfs_id, s.name, s.code, s.lat, s.lon, s.updated_at);");
-        }
-    }
+    // Upserts are set-based: each batch is sent as one JSON array and applied by a single
+    // statement (MERGE ... OPENJSON on SQL Server, INSERT ... ON CONFLICT over json_each on
+    // SQLite). A poll cycle touches hundreds of rows every few minutes, so one round trip and
+    // one transaction per row is what made collection expensive.
 
+    public Task UpsertStopAsync(string gtfsId, string name, string? code, double? lat, double? lon) =>
+        UpsertStopsBatchAsync([new Dictionary<string, object?>
+        {
+            ["gtfs_id"] = gtfsId, ["name"] = name, ["code"] = code, ["lat"] = lat, ["lon"] = lon,
+        }]);
+
+    /// <summary>
+    /// Inserts or updates stops. updated_at is always refreshed, also for unchanged stops:
+    /// it records when discovery last saw the stop in the feed.
+    /// </summary>
     public async Task UpsertStopsBatchAsync(List<Dictionary<string, object?>> stops)
     {
-        foreach (var s in stops)
-            await UpsertStopAsync(
-                (string)s["gtfs_id"]!,
-                (string)s["name"]!,
-                s.GetValueOrDefault("code") as string,
-                s.GetValueOrDefault("lat") as double?,
-                s.GetValueOrDefault("lon") as double?);
+        if (stops.Count == 0) return;
+        var json = ToJsonRows(LastPerKey(stops, s => (string)s["gtfs_id"]!), s => new object?[]
+        {
+            s["gtfs_id"], s["name"], s.GetValueOrDefault("code"), s.GetValueOrDefault("lat"), s.GetValueOrDefault("lon"),
+        });
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        var sql = IsSqlite
+            ? @"INSERT INTO stops (gtfs_id, name, code, lat, lon, updated_at)
+                SELECT json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'), json_extract(j.value, '$[2]'),
+                       json_extract(j.value, '$[3]'), json_extract(j.value, '$[4]'), {1}
+                FROM json_each({0}) AS j WHERE true
+                ON CONFLICT(gtfs_id) DO UPDATE SET
+                    name=excluded.name, code=excluded.code,
+                    lat=excluded.lat, lon=excluded.lon, updated_at=excluded.updated_at"
+            : @"MERGE stops AS t
+                USING (SELECT gtfs_id, name, code, lat, lon
+                       FROM OPENJSON({0}) WITH (gtfs_id NVARCHAR(450) '$[0]', name NVARCHAR(MAX) '$[1]',
+                           code NVARCHAR(MAX) '$[2]', lat FLOAT '$[3]', lon FLOAT '$[4]')) AS s
+                ON t.gtfs_id = s.gtfs_id
+                WHEN MATCHED THEN UPDATE SET
+                    name=s.name, code=s.code, lat=s.lat, lon=s.lon, updated_at={1}
+                WHEN NOT MATCHED THEN INSERT (gtfs_id, name, code, lat, lon, updated_at)
+                    VALUES (s.gtfs_id, s.name, s.code, s.lat, s.lon, {1});";
+        await _context.Database.ExecuteSqlRawAsync(sql, json, now);
     }
 
     public async Task<Stop?> GetStopAsync(string gtfsId) =>
@@ -366,40 +379,44 @@ public class DatabaseService
     // Route operations
     // -----------------------------------------------------------------------
 
-    public async Task UpsertRouteAsync(string gtfsId, string? shortName, string? longName, string? mode)
-    {
-        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        if (IsSqlite)
+    public Task UpsertRouteAsync(string gtfsId, string? shortName, string? longName, string? mode) =>
+        UpsertRoutesBatchAsync([new Dictionary<string, object?>
         {
-            await _context.Database.ExecuteSqlAsync($@"
-                INSERT INTO routes (gtfs_id, short_name, long_name, mode, updated_at)
-                VALUES ({gtfsId}, {shortName}, {longName}, {mode}, {now})
-                ON CONFLICT(gtfs_id) DO UPDATE SET
-                    short_name=excluded.short_name, long_name=excluded.long_name,
-                    mode=excluded.mode, updated_at=excluded.updated_at");
-        }
-        else
-        {
-            await _context.Database.ExecuteSqlAsync($@"
-                MERGE routes AS t
-                USING (SELECT {gtfsId} AS gtfs_id, {shortName} AS short_name,
-                              {longName} AS long_name, {mode} AS mode, {now} AS updated_at) AS s
-                ON t.gtfs_id = s.gtfs_id
-                WHEN MATCHED THEN UPDATE SET
-                    short_name=s.short_name, long_name=s.long_name, mode=s.mode, updated_at=s.updated_at
-                WHEN NOT MATCHED THEN INSERT (gtfs_id, short_name, long_name, mode, updated_at)
-                    VALUES (s.gtfs_id, s.short_name, s.long_name, s.mode, s.updated_at);");
-        }
-    }
+            ["gtfs_id"] = gtfsId, ["short_name"] = shortName, ["long_name"] = longName, ["mode"] = mode,
+        }]);
 
+    /// <summary>Inserts new routes and updates changed ones; unchanged routes are not written.</summary>
     public async Task UpsertRoutesBatchAsync(List<Dictionary<string, object?>> routes)
     {
-        foreach (var r in routes)
-            await UpsertRouteAsync(
-                (string)r["gtfs_id"]!,
-                r.GetValueOrDefault("short_name") as string,
-                r.GetValueOrDefault("long_name") as string,
-                r.GetValueOrDefault("mode") as string);
+        if (routes.Count == 0) return;
+        var json = ToJsonRows(LastPerKey(routes, r => (string)r["gtfs_id"]!), r => new object?[]
+        {
+            r["gtfs_id"], r.GetValueOrDefault("short_name"), r.GetValueOrDefault("long_name"), r.GetValueOrDefault("mode"),
+        });
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        var sql = IsSqlite
+            ? @"INSERT INTO routes (gtfs_id, short_name, long_name, mode, updated_at)
+                SELECT json_extract(j.value, '$[0]'), json_extract(j.value, '$[1]'),
+                       json_extract(j.value, '$[2]'), json_extract(j.value, '$[3]'), {1}
+                FROM json_each({0}) AS j WHERE true
+                ON CONFLICT(gtfs_id) DO UPDATE SET
+                    short_name=excluded.short_name, long_name=excluded.long_name,
+                    mode=excluded.mode, updated_at=excluded.updated_at
+                WHERE routes.short_name IS NOT excluded.short_name
+                   OR routes.long_name IS NOT excluded.long_name
+                   OR routes.mode IS NOT excluded.mode"
+            : @"MERGE routes AS t
+                USING (SELECT gtfs_id, short_name, long_name, mode
+                       FROM OPENJSON({0}) WITH (gtfs_id NVARCHAR(450) '$[0]', short_name NVARCHAR(MAX) '$[1]',
+                           long_name NVARCHAR(MAX) '$[2]', mode NVARCHAR(MAX) '$[3]')) AS s
+                ON t.gtfs_id = s.gtfs_id
+                WHEN MATCHED AND NOT EXISTS (SELECT t.short_name, t.long_name, t.mode
+                                             INTERSECT SELECT s.short_name, s.long_name, s.mode)
+                    THEN UPDATE SET short_name=s.short_name, long_name=s.long_name, mode=s.mode, updated_at={1}
+                WHEN NOT MATCHED THEN INSERT (gtfs_id, short_name, long_name, mode, updated_at)
+                    VALUES (s.gtfs_id, s.short_name, s.long_name, s.mode, {1});";
+        await _context.Database.ExecuteSqlRawAsync(sql, json, now);
     }
 
     public async Task<List<string>> GetAllRoutesAsync(string? feedId = null, CancellationToken ct = default)
@@ -440,112 +457,117 @@ public class DatabaseService
     // Trip operations
     // -----------------------------------------------------------------------
 
+    /// <summary>
+    /// Inserts new trips and updates changed ones; unchanged trips are not written. Trips whose
+    /// route is not stored yet are skipped.
+    /// </summary>
     public async Task UpsertTripsBatchAsync(List<Dictionary<string, object?>> trips)
     {
+        if (trips.Count == 0) return;
+        var json = ToJsonRows(LastPerKey(trips, t => (string)t["gtfs_id"]!), t => new object?[]
+        {
+            t["gtfs_id"], t.GetValueOrDefault("route_gtfs_id"), t.GetValueOrDefault("headsign"), t.GetValueOrDefault("direction_id"),
+        });
         var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
 
-        // Resolve route IDs
-        var routeGtfsIds = trips
-            .Select(t => t.GetValueOrDefault("route_gtfs_id") as string)
-            .Where(id => id != null).Distinct().ToList();
-        var routeMap = await _context.Routes
-            .Where(r => routeGtfsIds.Contains(r.GtfsId))
-            .ToDictionaryAsync(r => r.GtfsId, r => r.Id);
-
-        foreach (var t in trips)
-        {
-            var gid = (string)t["gtfs_id"]!;
-            var routeGtfsId = t.GetValueOrDefault("route_gtfs_id") as string;
-            long? routeId = routeGtfsId != null && routeMap.TryGetValue(routeGtfsId, out var rid) ? rid : null;
-            var hs = t.GetValueOrDefault("headsign") as string;
-            var did = t.GetValueOrDefault("direction_id") as int?;
-
-            if (routeId == null) continue; // Can't store trip without route
-
-            if (IsSqlite)
-            {
-                await _context.Database.ExecuteSqlAsync($@"
-                    INSERT INTO trips (gtfs_id, route_id, headsign, direction_id, updated_at)
-                    VALUES ({gid}, {routeId}, {hs}, {did}, {now})
-                    ON CONFLICT(gtfs_id) DO UPDATE SET
-                        route_id=excluded.route_id, headsign=excluded.headsign,
-                        direction_id=excluded.direction_id, updated_at=excluded.updated_at");
-            }
-            else
-            {
-                await _context.Database.ExecuteSqlAsync($@"
-                    MERGE trips AS t
-                    USING (SELECT {gid} AS gtfs_id, {routeId} AS route_id,
-                                  {hs} AS headsign, {did} AS direction_id, {now} AS updated_at) AS s
-                    ON t.gtfs_id = s.gtfs_id
-                    WHEN MATCHED THEN UPDATE SET
-                        route_id=s.route_id, headsign=s.headsign,
-                        direction_id=s.direction_id, updated_at=s.updated_at
-                    WHEN NOT MATCHED THEN INSERT (gtfs_id, route_id, headsign, direction_id, updated_at)
-                        VALUES (s.gtfs_id, s.route_id, s.headsign, s.direction_id, s.updated_at);");
-            }
-        }
+        var sql = IsSqlite
+            ? @"INSERT INTO trips (gtfs_id, route_id, headsign, direction_id, updated_at)
+                SELECT json_extract(j.value, '$[0]'), r.id, json_extract(j.value, '$[2]'), json_extract(j.value, '$[3]'), {1}
+                FROM json_each({0}) AS j
+                JOIN routes r ON r.gtfs_id = json_extract(j.value, '$[1]')
+                WHERE true
+                ON CONFLICT(gtfs_id) DO UPDATE SET
+                    route_id=excluded.route_id, headsign=excluded.headsign,
+                    direction_id=excluded.direction_id, updated_at=excluded.updated_at
+                WHERE trips.route_id <> excluded.route_id
+                   OR trips.headsign IS NOT excluded.headsign
+                   OR trips.direction_id IS NOT excluded.direction_id"
+            : @"MERGE trips AS t
+                USING (SELECT j.gtfs_id, r.id AS route_id, j.headsign, j.direction_id
+                       FROM OPENJSON({0}) WITH (gtfs_id NVARCHAR(450) '$[0]', route_gtfs_id NVARCHAR(450) '$[1]',
+                           headsign NVARCHAR(MAX) '$[2]', direction_id INT '$[3]') AS j
+                       JOIN routes r ON r.gtfs_id = j.route_gtfs_id) AS s
+                ON t.gtfs_id = s.gtfs_id
+                WHEN MATCHED AND NOT EXISTS (SELECT t.route_id, t.headsign, t.direction_id
+                                             INTERSECT SELECT s.route_id, s.headsign, s.direction_id)
+                    THEN UPDATE SET route_id=s.route_id, headsign=s.headsign,
+                        direction_id=s.direction_id, updated_at={1}
+                WHEN NOT MATCHED THEN INSERT (gtfs_id, route_id, headsign, direction_id, updated_at)
+                    VALUES (s.gtfs_id, s.route_id, s.headsign, s.direction_id, {1});";
+        await _context.Database.ExecuteSqlRawAsync(sql, json, now);
     }
 
     // -----------------------------------------------------------------------
     // Observation operations
     // -----------------------------------------------------------------------
 
+    /// <summary>
+    /// Inserts or updates the best known result per (stop, trip, service date). A higher
+    /// delay_source always wins (MEASURED(2) > PROPAGATED(1) > SCHEDULED(0)); the scheduled
+    /// departure is always refreshed. Rows that would not change are not written, and
+    /// observations for unknown stops or trips are skipped.
+    /// </summary>
     public async Task UpsertObservationsBatchAsync(List<Dictionary<string, object?>> observations)
     {
         if (observations.Count == 0) return;
 
-        var stopGtfsIds = observations.Select(o => (string)o["stop_gtfs_id"]!).Distinct().ToList();
-        var tripGtfsIds = observations.Select(o => (string)o["trip_gtfs_id"]!).Distinct().ToList();
-
-        var stops = await _context.Stops
-            .Where(s => stopGtfsIds.Contains(s.GtfsId))
-            .ToDictionaryAsync(s => s.GtfsId, s => s.Id);
-        var trips = await _context.Trips
-            .Where(t => tripGtfsIds.Contains(t.GtfsId))
-            .ToDictionaryAsync(t => t.GtfsId, t => t.Id);
-        var states = await _context.RealtimeStates
-            .ToDictionaryAsync(rs => rs.Name, rs => rs.Id);
-
+        // A single statement cannot touch the same row twice, so fold duplicates of a key in
+        // order, applying the same precedence the database applies between batches.
+        var folded = new Dictionary<(string Stop, string Trip, int Date), ObservationRow>();
         foreach (var obs in observations)
         {
-            var stopGtfsId = (string)obs["stop_gtfs_id"]!;
-            var tripGtfsId = (string)obs["trip_gtfs_id"]!;
-            if (!stops.TryGetValue(stopGtfsId, out var stopId)) continue;
-            if (!trips.TryGetValue(tripGtfsId, out var tripId)) continue;
+            var stateName = obs.GetValueOrDefault("realtime_state") as string;
+            var row = new ObservationRow(
+                (string)obs["stop_gtfs_id"]!, (string)obs["trip_gtfs_id"]!,
+                Convert.ToInt32(obs["service_date"]), Convert.ToInt32(obs["scheduled_departure"]),
+                GetNullableInt(obs, "departure_delay"), Convert.ToInt32(obs["delay_source"]),
+                stateName != null && RealtimeStateIds.TryGetValue(stateName, out var stateId) ? stateId : null);
+            var key = (row.StopGtfsId, row.TripGtfsId, row.ServiceDate);
+            folded[key] = folded.TryGetValue(key, out var earlier) && row.DelaySource < earlier.DelaySource
+                ? earlier with { ScheduledDeparture = row.ScheduledDeparture }
+                : row;
+        }
+        var json = ToJsonRows(folded.Values, r => new object?[]
+        {
+            r.StopGtfsId, r.TripGtfsId, r.ServiceDate, r.ScheduledDeparture, r.DepartureDelay, r.DelaySource, r.RealtimeStateId,
+        });
 
-            var sd = Convert.ToInt32(obs["service_date"]);
-            var sDep = Convert.ToInt32(obs["scheduled_departure"]);
-            int? dDelay = GetNullableInt(obs, "departure_delay");
-            var delaySrc = Convert.ToInt32(obs["delay_source"]);
-            var stateStr = obs.GetValueOrDefault("realtime_state") as string;
-            int? stateId = stateStr != null && states.TryGetValue(stateStr, out var sId) ? sId : null;
-
-            if (IsSqlite)
-            {
-                // Higher delay_source always wins: MEASURED(2) > PROPAGATED(1) > SCHEDULED(0)
-                await _context.Database.ExecuteSqlAsync($@"
-                    INSERT INTO observations (stop_id, trip_id, service_date,
-                        scheduled_departure, departure_delay, delay_source, realtime_state_id)
-                    VALUES ({stopId}, {tripId}, {sd}, {sDep}, {dDelay}, {delaySrc}, {stateId})
-                    ON CONFLICT(stop_id, trip_id, service_date) DO UPDATE SET
-                        scheduled_departure=excluded.scheduled_departure,
-                        departure_delay=CASE WHEN excluded.delay_source >= delay_source
-                            THEN excluded.departure_delay ELSE departure_delay END,
-                        delay_source=CASE WHEN excluded.delay_source >= delay_source
-                            THEN excluded.delay_source ELSE delay_source END,
-                        realtime_state_id=CASE WHEN excluded.delay_source >= delay_source
-                            THEN excluded.realtime_state_id ELSE realtime_state_id END");
-            }
-            else
-            {
-                await _context.Database.ExecuteSqlAsync($@"
-                    MERGE observations AS t
-                    USING (SELECT {stopId} AS stop_id, {tripId} AS trip_id, {sd} AS service_date,
-                                  {sDep} AS scheduled_departure, {dDelay} AS departure_delay,
-                                  {delaySrc} AS delay_source, {stateId} AS realtime_state_id) AS s
-                    ON t.stop_id=s.stop_id AND t.trip_id=s.trip_id AND t.service_date=s.service_date
-                    WHEN MATCHED THEN UPDATE SET
+        var sql = IsSqlite
+            ? @"INSERT INTO observations (stop_id, trip_id, service_date,
+                    scheduled_departure, departure_delay, delay_source, realtime_state_id)
+                SELECT st.id, tr.id, json_extract(j.value, '$[2]'), json_extract(j.value, '$[3]'),
+                       json_extract(j.value, '$[4]'), json_extract(j.value, '$[5]'), json_extract(j.value, '$[6]')
+                FROM json_each({0}) AS j
+                JOIN stops st ON st.gtfs_id = json_extract(j.value, '$[0]')
+                JOIN trips tr ON tr.gtfs_id = json_extract(j.value, '$[1]')
+                WHERE true
+                ON CONFLICT(stop_id, trip_id, service_date) DO UPDATE SET
+                    scheduled_departure=excluded.scheduled_departure,
+                    departure_delay=CASE WHEN excluded.delay_source >= delay_source
+                        THEN excluded.departure_delay ELSE departure_delay END,
+                    delay_source=CASE WHEN excluded.delay_source >= delay_source
+                        THEN excluded.delay_source ELSE delay_source END,
+                    realtime_state_id=CASE WHEN excluded.delay_source >= delay_source
+                        THEN excluded.realtime_state_id ELSE realtime_state_id END
+                WHERE observations.scheduled_departure <> excluded.scheduled_departure
+                   OR (excluded.delay_source >= observations.delay_source
+                       AND (observations.delay_source <> excluded.delay_source
+                            OR observations.departure_delay IS NOT excluded.departure_delay
+                            OR observations.realtime_state_id IS NOT excluded.realtime_state_id))"
+            : @"MERGE observations AS t
+                USING (SELECT st.id AS stop_id, tr.id AS trip_id, j.service_date, j.scheduled_departure,
+                              j.departure_delay, j.delay_source, j.realtime_state_id
+                       FROM OPENJSON({0}) WITH (stop_gtfs_id NVARCHAR(450) '$[0]', trip_gtfs_id NVARCHAR(450) '$[1]',
+                           service_date INT '$[2]', scheduled_departure INT '$[3]', departure_delay INT '$[4]',
+                           delay_source INT '$[5]', realtime_state_id INT '$[6]') AS j
+                       JOIN stops st ON st.gtfs_id = j.stop_gtfs_id
+                       JOIN trips tr ON tr.gtfs_id = j.trip_gtfs_id) AS s
+                ON t.stop_id=s.stop_id AND t.trip_id=s.trip_id AND t.service_date=s.service_date
+                WHEN MATCHED AND (t.scheduled_departure <> s.scheduled_departure
+                        OR (s.delay_source >= t.delay_source
+                            AND NOT EXISTS (SELECT t.departure_delay, t.delay_source, t.realtime_state_id
+                                            INTERSECT SELECT s.departure_delay, s.delay_source, s.realtime_state_id)))
+                    THEN UPDATE SET
                         scheduled_departure=s.scheduled_departure,
                         departure_delay=CASE WHEN s.delay_source >= t.delay_source
                             THEN s.departure_delay ELSE t.departure_delay END,
@@ -553,11 +575,84 @@ public class DatabaseService
                             THEN s.delay_source ELSE t.delay_source END,
                         realtime_state_id=CASE WHEN s.delay_source >= t.delay_source
                             THEN s.realtime_state_id ELSE t.realtime_state_id END
-                    WHEN NOT MATCHED THEN INSERT (stop_id, trip_id, service_date, scheduled_departure,
-                        departure_delay, delay_source, realtime_state_id)
-                    VALUES (s.stop_id, s.trip_id, s.service_date, s.scheduled_departure,
-                        s.departure_delay, s.delay_source, s.realtime_state_id);");
+                WHEN NOT MATCHED THEN INSERT (stop_id, trip_id, service_date, scheduled_departure,
+                    departure_delay, delay_source, realtime_state_id)
+                VALUES (s.stop_id, s.trip_id, s.service_date, s.scheduled_departure,
+                    s.departure_delay, s.delay_source, s.realtime_state_id);";
+        await _context.Database.ExecuteSqlRawAsync(sql, json);
+    }
+
+    private sealed record ObservationRow(string StopGtfsId, string TripGtfsId, int ServiceDate,
+        int ScheduledDeparture, int? DepartureDelay, int DelaySource, int? RealtimeStateId);
+
+    /// <summary>Serializes rows as a JSON array of positional arrays, the input of the set-based upserts.</summary>
+    private static string ToJsonRows<T>(IEnumerable<T> rows, Func<T, object?[]> columns) =>
+        JsonSerializer.Serialize(rows.Select(columns));
+
+    /// <summary>Keeps the last row per key, so one statement never touches the same row twice.</summary>
+    private static IEnumerable<Dictionary<string, object?>> LastPerKey(
+        List<Dictionary<string, object?>> rows, Func<Dictionary<string, object?>, string> key)
+    {
+        var byKey = new Dictionary<string, Dictionary<string, object?>>();
+        foreach (var row in rows) byKey[key(row)] = row;
+        return byKey.Values;
+    }
+
+    // -----------------------------------------------------------------------
+    // Retention
+    // -----------------------------------------------------------------------
+
+    /// <summary>
+    /// Deletes observations with a service date before <paramref name="cutoffServiceDate"/>
+    /// (YYYYMMDD), at most <paramref name="batchSize"/> rows per statement and
+    /// <paramref name="maxBatches"/> statements per call. Small batches keep each delete short
+    /// and below the lock-escalation threshold, so collection and reports are not blocked.
+    /// No further batch is started once <paramref name="timeBudget"/> is spent.
+    /// Returns the number of rows deleted.
+    /// </summary>
+    public Task<int> PurgeObservationsBeforeAsync(int cutoffServiceDate, int batchSize = 1000,
+        int maxBatches = 20, TimeSpan? timeBudget = null, CancellationToken ct = default) =>
+        DeleteInBatchesAsync("observations", "service_date", cutoffServiceDate, batchSize, maxBatches, timeBudget, ct);
+
+    /// <summary>Deletes collection log entries queried before <paramref name="cutoffUnix"/>, in batches.</summary>
+    public Task<int> PurgeCollectionLogBeforeAsync(long cutoffUnix, int batchSize = 1000,
+        int maxBatches = 20, TimeSpan? timeBudget = null, CancellationToken ct = default) =>
+        DeleteInBatchesAsync("collection_log", "queried_at", cutoffUnix, batchSize, maxBatches, timeBudget, ct);
+
+    public Task<bool> HasObservationsBeforeAsync(int cutoffServiceDate, CancellationToken ct = default) =>
+        _context.Observations.AnyAsync(o => o.ServiceDate < cutoffServiceDate, ct);
+
+    public Task<bool> HasCollectionLogBeforeAsync(long cutoffUnix, CancellationToken ct = default) =>
+        _context.CollectionLog.AnyAsync(l => l.QueriedAt < cutoffUnix, ct);
+
+    private async Task<int> DeleteInBatchesAsync(string table, string column, long cutoff,
+        int batchSize, int maxBatches, TimeSpan? timeBudget, CancellationToken ct)
+    {
+        // Table and column are fixed identifiers supplied by the callers above, never user input.
+        var sql = IsSqlite
+            ? $"DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE {column} < {{1}} LIMIT {{0}})"
+            : $"DELETE TOP ({{0}}) FROM {table} WHERE {column} < {{1}}";
+
+        // Purging runs in the background and may hit cold pages on a small database tier:
+        // allow a batch more time than an interactive query, then restore the previous timeout.
+        var previousTimeout = _context.Database.GetCommandTimeout();
+        _context.Database.SetCommandTimeout(TimeSpan.FromSeconds(60));
+        var stopwatch = Stopwatch.StartNew();
+        try
+        {
+            int total = 0;
+            for (int batch = 0; batch < maxBatches; batch++)
+            {
+                var deleted = await _context.Database.ExecuteSqlRawAsync(sql, [batchSize, cutoff], ct);
+                total += deleted;
+                if (deleted < batchSize) break;
+                if (timeBudget.HasValue && stopwatch.Elapsed >= timeBudget.Value) break;
             }
+            return total;
+        }
+        finally
+        {
+            _context.Database.SetCommandTimeout(previousTimeout);
         }
     }
 
@@ -567,15 +662,13 @@ public class DatabaseService
         CancellationToken ct = default)
     {
         var allStops = string.IsNullOrEmpty(stopId);
-        var parms = new List<(string Name, object? Value)>
-        {
-            ("@start", startDate), ("@end", endDate)
-        };
-        var selectCols = allStops ? $"SELECT {ObsColumns}, s.name AS stop_name" : $"SELECT {ObsColumns}";
-        var sql = $"{selectCols} {ObsJoins} WHERE o.service_date>=@start AND o.service_date<=@end";
-        AppendStopFilter(ref sql, parms, stopId, feedId);
-        AppendFilters(ref sql, parms, route, timeFrom, timeTo, headsign);
-        AppendPastOnlyFilter(ref sql, parms);
+        var filter = new ReportFilter(stopId, startDate, endDate, route, headsign, timeFrom, timeTo, feedId);
+        var parms = new List<(string Name, object? Value)>();
+        var fromWhere = ReportSql.FromWhere(filter, parms, scopeToFeed: true,
+            joinStops: true, joinTrips: true, joinRoutes: true);
+        var sql = allStops
+            ? $"SELECT {ObsColumns}, s.name AS stop_name {fromWhere}"
+            : $"SELECT {ObsColumns} {fromWhere}";
         sql += " ORDER BY o.service_date DESC, o.scheduled_departure DESC";
         sql += IsSqlite ? " LIMIT 300" : " OFFSET 0 ROWS FETCH NEXT 300 ROWS ONLY";
         return await ReadObservationsRawAsync("observations", sql, parms, includeStopName: allStops, ct: ct);
@@ -644,32 +737,6 @@ public class DatabaseService
         JOIN trips t ON o.trip_id=t.id
         JOIN routes r ON t.route_id=r.id";
 
-    private static void AppendStopFilter(ref string sql, List<(string Name, object? Value)> parms,
-        string? stopId, string? feedId)
-    {
-        if (!string.IsNullOrEmpty(stopId)) { sql += " AND s.gtfs_id=@sid"; parms.Add(("@sid", stopId)); }
-        else if (!string.IsNullOrEmpty(feedId)) { sql += " AND s.gtfs_id LIKE @feed"; parms.Add(("@feed", $"{feedId}:%")); }
-    }
-
-    private static void AppendFilters(ref string sql, List<(string Name, object? Value)> parms,
-        string? route, int? timeFrom, int? timeTo, string? headsign = null)
-    {
-        if (!string.IsNullOrEmpty(route)) { sql += " AND r.short_name=@route"; parms.Add(("@route", route)); }
-        if (!string.IsNullOrEmpty(headsign)) { sql += " AND t.headsign=@headsign"; parms.Add(("@headsign", headsign)); }
-        if (timeFrom.HasValue) { sql += " AND o.scheduled_departure>=@tf"; parms.Add(("@tf", timeFrom.Value)); }
-        if (timeTo.HasValue) { sql += " AND o.scheduled_departure<=@tt"; parms.Add(("@tt", timeTo.Value)); }
-    }
-
-    private static void AppendPastOnlyFilter(ref string sql, List<(string Name, object? Value)> parms)
-    {
-        var helsinkiNow = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, HelsinkiTz);
-        var today = int.Parse(helsinkiNow.ToString("yyyyMMdd"));
-        var nowSecs = (int)helsinkiNow.TimeOfDay.TotalSeconds;
-        sql += " AND (o.service_date < @today OR o.scheduled_departure <= @now_secs)";
-        parms.Add(("@today", today));
-        parms.Add(("@now_secs", nowSecs));
-    }
-
     private static int? GetNullableInt(Dictionary<string, object?> dict, string key)
     {
         var val = dict.GetValueOrDefault(key);
@@ -730,97 +797,78 @@ public class DatabaseService
         }
     }
 
-    private async Task<List<T>> QueryRawAsync<T>(string operation, string sql,
-        List<(string Name, object? Value)> parms, Func<DbDataReader, T> mapper,
-        CancellationToken ct = default)
-    {
-        var stopwatch = Stopwatch.StartNew();
-        var conn = _context.Database.GetDbConnection();
-        bool wasOpen = conn.State == ConnectionState.Open;
-        if (!wasOpen) await conn.OpenAsync(ct);
-        try
-        {
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = sql;
-            foreach (var (name, val) in parms)
-            {
-                var p = cmd.CreateParameter();
-                p.ParameterName = name;
-                p.Value = val ?? DBNull.Value;
-                cmd.Parameters.Add(p);
-            }
-            using var reader = await cmd.ExecuteReaderAsync(ct);
-            var result = new List<T>();
-            while (await reader.ReadAsync(ct))
-                result.Add(mapper(reader));
-            _logger.LogInformation("Database report query {Operation} completed in {ElapsedMs} ms with {RowCount} result rows",
-                operation, stopwatch.ElapsedMilliseconds, result.Count);
-            return result;
-        }
-        finally
-        {
-            if (!wasOpen) await conn.CloseAsync();
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Faceted filter options
     // -----------------------------------------------------------------------
 
-    public async Task<object> GetFacetsAsync(string? stopId, string? route, string? headsign,
+    /// <summary>
+    /// Options for the dashboard's filter dropdowns. Each list is narrowed by the other filters
+    /// but not by its own, so the user can still switch to a different value.
+    /// </summary>
+    public async Task<FacetResult> GetFacetsAsync(string? stopId, string? route, string? headsign,
         int start, int end, int? timeFrom, int? timeTo, string? feedId,
         CancellationToken ct = default)
     {
-        // Stops facet: filtered by route + headsign (not by stop), scoped to feedId
-        var stopsJoins = "FROM observations o JOIN stops s ON o.stop_id=s.id";
-        if (!string.IsNullOrEmpty(route) || !string.IsNullOrEmpty(headsign))
-            stopsJoins += " JOIN trips t ON o.trip_id=t.id";
-        if (!string.IsNullOrEmpty(route))
-            stopsJoins += " JOIN routes r ON t.route_id=r.id";
-        var stopsSql = $"SELECT DISTINCT s.gtfs_id, s.name {stopsJoins} WHERE o.service_date>=@start AND o.service_date<=@end";
-        var stopsParms = new List<(string, object?)> { ("@start", start), ("@end", end) };
-        if (!string.IsNullOrEmpty(feedId)) { stopsSql += " AND s.gtfs_id LIKE @feed"; stopsParms.Add(("@feed", $"{feedId}:%")); }
-        AppendFilters(ref stopsSql, stopsParms, route, timeFrom, timeTo, headsign);
-        AppendPastOnlyFilter(ref stopsSql, stopsParms);
-        stopsSql += " ORDER BY s.name";
+        var filter = new ReportFilter(stopId, start, end, route, headsign, timeFrom, timeTo, feedId);
 
-        // Routes facet: filtered by stop + headsign (not by route)
-        const string routeJoins = @"FROM observations o
-            JOIN stops s ON o.stop_id=s.id
-            JOIN trips t ON o.trip_id=t.id
-            JOIN routes r ON t.route_id=r.id";
-        var routesSql = $"SELECT DISTINCT r.short_name {routeJoins} WHERE r.short_name IS NOT NULL AND o.service_date>=@start AND o.service_date<=@end";
-        var routesParms = new List<(string, object?)> { ("@start", start), ("@end", end) };
-        AppendStopFilter(ref routesSql, routesParms, stopId, feedId);
-        AppendFilters(ref routesSql, routesParms, null, timeFrom, timeTo, headsign);
-        AppendPastOnlyFilter(ref routesSql, routesParms);
-        routesSql += " ORDER BY r.short_name";
-
-        // Headsigns facet: filtered by stop + route (not by headsign)
-        var headsignJoins = @"FROM observations o
-            JOIN stops s ON o.stop_id=s.id
-            JOIN trips t ON o.trip_id=t.id";
-        if (!string.IsNullOrEmpty(route))
-            headsignJoins += " JOIN routes r ON t.route_id=r.id";
-        var headsignsSql = $"SELECT DISTINCT t.headsign {headsignJoins} WHERE t.headsign IS NOT NULL AND o.service_date>=@start AND o.service_date<=@end";
-        var headsignsParms = new List<(string, object?)> { ("@start", start), ("@end", end) };
-        AppendStopFilter(ref headsignsSql, headsignsParms, stopId, feedId);
-        AppendFilters(ref headsignsSql, headsignsParms, route, timeFrom, timeTo, null);
-        AppendPastOnlyFilter(ref headsignsSql, headsignsParms);
-        headsignsSql += " ORDER BY t.headsign";
-
-        var stops = await QueryRawAsync("stop facets", stopsSql, stopsParms,
-            r => new { value = r.GetString(0), name = r.GetString(1) }, ct);
-        var routes = await QueryRawAsync("route facets", routesSql, routesParms,
-            r => r.GetString(0), ct);
-        var headsigns = await QueryRawAsync("headsign facets", headsignsSql, headsignsParms,
-            r => r.IsDBNull(0) ? null : r.GetString(0), ct);
-
-        return new
+        // Stops: probe each stop for one matching observation instead of scanning the date range.
+        var stopsParms = new List<(string Name, object? Value)>();
+        var stopsFromWhere = ReportSql.FromWhere(filter, stopsParms, scopeToFeed: false, applyStop: false);
+        var stopsSql = $"SELECT s.gtfs_id, s.name FROM stops s WHERE EXISTS (SELECT 1 {stopsFromWhere} AND o.stop_id=s.id)";
+        if (!string.IsNullOrEmpty(feedId))
         {
-            stops,
-            routes,
-            headsigns = headsigns.Where(h => h != null).ToList()
-        };
+            stopsSql += " AND s.gtfs_id LIKE @stop_feed";
+            stopsParms.Add(("@stop_feed", ReportSql.FeedPattern(feedId)));
+        }
+        stopsSql += " ORDER BY s.name";
+        // Without route/headsign filters the probe is a pure index seek per stop. The hint keeps
+        // that plan for every range; a plan compiled for a short range would otherwise scan the
+        // whole date range when reused for a long one. With those filters the probe needs joins,
+        // where the hint was measured to pick a much worse plan, so it is left to the optimizer.
+        if (string.IsNullOrEmpty(route) && string.IsNullOrEmpty(headsign))
+            stopsSql += _reports.RangeScanHint;
+        var stops = await _reports.QueryAsync("stop facets", stopsSql, stopsParms,
+            r => new FacetStop(r.GetString(0), r.GetString(1)), ct);
+
+        // Routes and headsigns: one scan finds the distinct trips in range; their (route, headsign)
+        // pairs then yield both lists. Ranks and match flags are computed by the database so that
+        // ordering and comparisons follow its collation exactly as the report queries do.
+        var pairParms = new List<(string Name, object? Value)>();
+        var tripsFromWhere = ReportSql.FromWhere(filter, pairParms,
+            scopeToFeed: await _reports.NeedsFeedScopeAsync(filter, ct), applyRoute: false, applyHeadsign: false);
+        var routeMatch = "1";
+        if (!string.IsNullOrEmpty(route))
+        {
+            routeMatch = "CASE WHEN x.short_name=@route_match THEN 1 ELSE 0 END";
+            pairParms.Add(("@route_match", route));
+        }
+        var headsignMatch = "1";
+        if (!string.IsNullOrEmpty(headsign))
+        {
+            headsignMatch = "CASE WHEN x.headsign=@headsign_match THEN 1 ELSE 0 END";
+            pairParms.Add(("@headsign_match", headsign));
+        }
+        var pairsSql = $@"SELECT x.short_name, x.headsign,
+                   DENSE_RANK() OVER (ORDER BY x.short_name) AS route_rank,
+                   DENSE_RANK() OVER (ORDER BY x.headsign) AS headsign_rank,
+                   {routeMatch} AS route_match, {headsignMatch} AS headsign_match
+            FROM (SELECT DISTINCT rt.short_name, tr.headsign
+                  FROM (SELECT o.trip_id {tripsFromWhere} GROUP BY o.trip_id) AS a
+                  JOIN trips tr ON tr.id=a.trip_id
+                  JOIN routes rt ON rt.id=tr.route_id) AS x{_reports.RangeScanHint}";
+        var pairs = await _reports.QueryAsync("route and headsign facets", pairsSql, pairParms, r => (
+            Route: r.IsDBNull(0) ? null : r.GetString(0),
+            Headsign: r.IsDBNull(1) ? null : r.GetString(1),
+            RouteRank: Convert.ToInt64(r.GetValue(2)),
+            HeadsignRank: Convert.ToInt64(r.GetValue(3)),
+            RouteMatches: Convert.ToInt32(r.GetValue(4)) == 1,
+            HeadsignMatches: Convert.ToInt32(r.GetValue(5)) == 1), ct);
+
+        var routes = pairs.Where(p => p.Route != null && p.HeadsignMatches)
+            .GroupBy(p => p.RouteRank).OrderBy(g => g.Key).Select(g => g.First().Route!).ToList();
+        var headsigns = pairs.Where(p => p.Headsign != null && p.RouteMatches)
+            .GroupBy(p => p.HeadsignRank).OrderBy(g => g.Key).Select(g => g.First().Headsign!).ToList();
+
+        return new FacetResult(stops, routes, headsigns);
     }
 }
