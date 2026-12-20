@@ -42,6 +42,7 @@ src/WalttiAnalyzer.Core/              # Shared library
     ├── ReportSql.cs                  # Shared FROM/WHERE builder, plan hint and timed query helper for report queries
     ├── DelayStats.cs                 # Timeliness classification and statistics over delay histograms
     ├── RetentionService.cs           # Deletes data older than Waltti:RetentionMonths
+    ├── SyncSchedule.cs               # Decides when recurring sync work (stop discovery) is due
     ├── DigitransitClient.cs          # GraphQL API client (typed HttpClient)
     ├── CollectorService.cs           # Data collection orchestration
     └── AnalyzerService.cs            # Statistics and reporting (histogram queries + DelayStats)
@@ -63,7 +64,8 @@ tests/WalttiAnalyzer.Tests/
 ├── TestDbFixture.cs                 # In-memory SQLite by default; SQL Server when WALTTI_TEST_SQLSERVER is set
 ├── DatabaseTests.cs                 # DB layer tests: upserts, facets, purge (async)
 ├── AnalyzerTests.cs                 # Statistics tests (async)
-└── RetentionTests.cs                # Retention cutoff and purge tests (async)
+├── RetentionTests.cs                # Retention cutoff and purge tests (async)
+└── SyncScheduleTests.cs             # Stop discovery schedule tests
 
 infra/
 ├── main.bicep           # Azure infrastructure (App Service, Azure SQL, App Insights)
@@ -77,6 +79,7 @@ infra/
 - `DataSyncBackgroundService` uses `IServiceScopeFactory` to create a new scope per sync cycle
 - All times stored in DB as UTC unix timestamps or seconds-since-midnight (as from API)
 - All display output uses Europe/Helsinki timezone
+- Measure elapsed time between instants (`DateTimeOffset` in UTC) and use Helsinki time only for calendar-day decisions. Never subtract a Helsinki wall-clock `DateTime` from a `DateTimeOffset`: the wall clock is read in the server's zone (UTC in Azure), which made stop discovery run on every sync cycle. Keep such decisions in testable static methods like `SyncSchedule.ShouldDiscover`
 - The code uses upserts keyed on `(stop_id, trip_id, service_date)` via `ON CONFLICT` (SQLite) or `MERGE` (SQL Server)
 - Upserts are set-based: each batch is sent as one JSON parameter and applied by one statement (`OPENJSON` on SQL Server, `json_each` on SQLite). Do not reintroduce per-row statements or per-row lookups; a poll cycle writes thousands of rows and production runs on Azure SQL Basic (5 DTU)
 - Trip and observation upserts skip rows whose values are unchanged, so most of a poll cycle writes nothing. Keep the change checks when adding columns (stops always refresh `updated_at`)
