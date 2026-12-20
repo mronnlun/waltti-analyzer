@@ -22,9 +22,6 @@ public class DataSyncBackgroundService : BackgroundService
     private static readonly TimeZoneInfo HelsinkiTz =
         TimeZoneInfo.FindSystemTimeZoneById("Europe/Helsinki");
 
-    /// <summary>Minimum minutes between stop discovery runs within the same day.</summary>
-    private const int DiscoveryIntervalMinutes = 50;
-
     /// <summary>Helsinki hour from which the daily retention purge may run: no buses, no users.</summary>
     private const int RetentionHour = 3;
 
@@ -82,19 +79,9 @@ public class DataSyncBackgroundService : BackgroundService
             var now = TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, HelsinkiTz);
             var feedId = _settings.FeedId;
 
-            // Stop/route discovery: once per hour (at top of hour), or immediately if never done today
-            bool shouldDiscover;
+            // Stop/route discovery: about once per hour, or immediately on the first cycle of a new day
             var lastDiscovery = await db.GetLatestCollectionAsync(feedId, "discover");
-            if (lastDiscovery == null)
-            {
-                shouldDiscover = true;
-            }
-            else
-            {
-                var lastTime = TimeZoneInfo.ConvertTime(
-                    DateTimeOffset.FromUnixTimeSeconds(lastDiscovery.QueriedAt), HelsinkiTz);
-                shouldDiscover = lastTime.Date < now.Date || (now - lastTime).TotalMinutes >= DiscoveryIntervalMinutes;
-            }
+            var shouldDiscover = SyncSchedule.ShouldDiscover(lastDiscovery?.QueriedAt, DateTimeOffset.UtcNow);
 
             if (shouldDiscover)
             {
